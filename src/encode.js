@@ -29,6 +29,18 @@ export function delays(count, fps, unit = 1) {
   return Array.from({ length: count }, (_, index) => at(index + 1) - at(index));
 }
 
+/** The most pixels a side can have in each format. */
+const LONGEST_SIDE = { webp: 16_383, gif: 65_535 };
+
+/** Asked before the recording starts, so that a refusal does not cost the finished frames. */
+export function checkSize({ width, height }, formats) {
+  for (const format of formats) {
+    if (Math.max(width, height) > (LONGEST_SIDE[format] ?? Infinity)) {
+      throw new UserError(`A ${format} of ${width}x${height} pixels is too large, the format ends at ${LONGEST_SIDE[format]} a side. Choose a smaller --width`);
+    }
+  }
+}
+
 function animate(files, { format, fps, quality, background }) {
   let picture = files.length > 1 ? sharp(files, { join: { animated: true }, limitInputPixels: false }) : sharp(files[0]);
   if (background) picture = picture.flatten({ background });

@@ -15,7 +15,9 @@ export const FRAMES = ['none', 'browser', 'phone'];
 /** Width of the finished video when none is given. */
 const WIDTHS = { desktop: 960, tablet: 640, phone: 390 };
 
-const LOCAL = /^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\]|[\w-]+\.local)(:|\/|$)/i;
+/** This computer and the local network, where servers rarely have a certificate. */
+export const LOCAL =
+  /^(localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|0\.0\.0\.0|\[::1\]|([\w-]+\.)+local(host)?)(:|\/|$)/i;
 
 /** Accepts `example.com`, `localhost:3000`, a full address or a path to an HTML file. */
 export function parseUrl(input) {

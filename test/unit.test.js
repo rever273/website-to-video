@@ -13,6 +13,8 @@ test('addresses can be typed the short way', () => {
   assert.equal(parseUrl(' example.com/a?b=c#d '), 'https://example.com/a?b=c#d');
   assert.equal(parseUrl('localhost:3000/x'), 'http://localhost:3000/x');
   assert.equal(parseUrl('127.0.0.1:8080'), 'http://127.0.0.1:8080/');
+  for (const host of ['192.168.1.5:3000', '10.0.0.2', '172.16.0.1:80', '172.31.9.9', 'app.localhost:3000', 'my.printer.local']) assert.match(parseUrl(host), /^http:/, host);
+  for (const host of ['172.32.0.1', '192.169.1.1', '10.example.com', 'localhost.example.com']) assert.match(parseUrl(host), /^https:/, host);
   assert.equal(parseUrl('http://[::1]:80/'), 'http://[::1]/');
   assert.equal(parseUrl('http://example.com'), 'http://example.com/');
   assert.equal(parseUrl('http://intranet:3000/'), 'http://intranet:3000/');
@@ -113,6 +115,10 @@ test('folder names are safe on every system', () => {
   assert.equal(slug('https://example.com/%E4%BD%A0%E5%A5%BD'), 'example.com-你好');
   assert.equal(slug('https://example.com/%zz'), 'example.com-zz');
   assert.doesNotMatch(slug('https://example.com/a:b*c?"<>|\\'), /[:*?"<>|\\/]/);
+  assert.equal(slug('https://app.example.com/#/about'), 'app.example.com-about');
+  const long = ['a', 'b'].map((end) => slug(`https://example.com/${'x'.repeat(100)}${end}`));
+  assert.notEqual(long[0], long[1]);
+  assert.ok(long.every((name) => name.length <= 80));
 });
 
 test('the snippet cannot be broken by a page title', () => {
@@ -134,6 +140,10 @@ test('nothing private or harmful gets into the results', () => {
   assert.equal(tidySite('file:///C:/Users/me/100%.html', {}).url, '100%.html');
   assert.doesNotMatch(snippet(local, resolve('v.webp')), /file:|Users\/me/);
   assert.doesNotMatch(snippet({ ...local, url: 'http://localhost:3000/' }, resolve('v.webp')), /localhost/);
+  assert.doesNotMatch(snippet({ ...local, url: 'http://192.168.1.5:3000/' }, resolve('v.webp')), /192\.168/);
+  const signed = `https://example.com/i.png?signature=${'a'.repeat(3000)}end`;
+  assert.equal(tidySite('https://example.com/', { image: signed }).image, signed);
+  assert.equal(tidySite('https://example.com/', { image: signed + 'a'.repeat(8000) }).image, null);
 });
 
 test('a run without an address asks only what fits and what is not known yet', async () => {

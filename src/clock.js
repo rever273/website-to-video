@@ -20,6 +20,7 @@ export function installClock() {
   const realSetTimeout = G.setTimeout.bind(G);
   const realClearTimeout = G.clearTimeout.bind(G);
   const realFrame = G.requestAnimationFrame?.bind(G);
+  const realFetch = G.fetch?.bind(G);
   const realCancelFrame = G.cancelAnimationFrame?.bind(G);
 
   let held = false;
@@ -166,9 +167,9 @@ export function installClock() {
   const all = (selector) => [...roots].flatMap((root) => [...root.querySelectorAll(selector)]);
 
   // Libraries line animations up by `startTime`. The browser would measure it against its stopped timeline.
+  const clock = inPage && Object.getOwnPropertyDescriptor(AnimationTimeline.prototype, 'currentTime');
+  const start = inPage && Object.getOwnPropertyDescriptor(Animation.prototype, 'startTime');
   if (inPage) {
-    const clock = Object.getOwnPropertyDescriptor(AnimationTimeline.prototype, 'currentTime');
-    const start = Object.getOwnPropertyDescriptor(Animation.prototype, 'startTime');
     const ours = (timeline) => held && timeline instanceof DocumentTimeline;
     Object.defineProperty(AnimationTimeline.prototype, 'currentTime', {
       ...clock,
@@ -188,6 +189,20 @@ export function installClock() {
         if (ours(this.timeline) && typeof value === 'number') this.currentTime = (time - value) * this.playbackRate;
       },
     });
+  }
+
+  /**
+   * A new animation waits for the browser to give it a start time. In an iframe from another site
+   * that time comes from the wrong clock once the timeline stands still, and the animation is lost.
+   */
+  function startAnimations() {
+    for (const root of roots) {
+      for (const animation of root.getAnimations()) {
+        if (!animation.pending || animation.playState !== 'running' || !animation.playbackRate || !(animation.timeline instanceof DocumentTimeline)) continue;
+        const at = clock.get.call(animation.timeline);
+        if (at !== null) start.set.call(animation, at - Number(animation.currentTime ?? 0) / animation.playbackRate);
+      }
+    }
   }
 
   /** The recorder has stopped the document timeline, so each animation is moved by hand. */
@@ -219,18 +234,74 @@ export function installClock() {
     }
   }
 
+  /**
+   * Some servers send a file only from its start, and the browser cannot jump around in it then.
+   * A copy in memory has no such limit.
+   */
+  const copied = new WeakSet();
+  let stuck = 0;
+  async function copyVideo(video) {
+    copied.add(video);
+    const { playbackRate, currentTime } = video;
+    const given = video.getAttribute('src');
+    /** Loads what the element now points at and goes on playing from the same place. */
+    const reload = async (change) => {
+      const ready = new Promise((done, fail) => {
+        video.addEventListener('loadeddata', done, { once: true });
+        video.addEventListener('error', fail, { once: true });
+        realSetTimeout(fail, 5000);
+      });
+      change();
+      await ready;
+      video.playbackRate = playbackRate;
+      video.play().catch(() => {});
+    };
+    const limit = new AbortController();
+    const timer = realSetTimeout(() => limit.abort(), 15_000);
+    let address;
+    try {
+      const response = await realFetch(video.currentSrc, { signal: limit.signal });
+      if (!response.ok || Number(response.headers.get('content-length')) > 200 * 1024 * 1024) throw new Error('no copy');
+      address = URL.createObjectURL(await response.blob());
+    } catch {
+      // Another site's file may be shown but not read.
+      stuck++;
+      return;
+    } finally {
+      realClearTimeout(timer);
+    }
+    try {
+      await reload(() => (video.src = address));
+      video.currentTime = currentTime;
+    } catch {
+      // The site's security rules can forbid the copy. Its own file is better than none.
+      stuck++;
+      await reload(() => {
+        if (given === null) video.removeAttribute('src');
+        else video.setAttribute('src', given);
+        video.load();
+      }).catch(() => {});
+    }
+  }
+
   const speeds = new WeakMap();
-  function moveVideos(ms) {
+  const plays = (video) => !video.paused && !video.ended && Number.isFinite(video.duration) && video.duration > 0;
+  const onScreen = (video) => {
+    const box = video.getBoundingClientRect();
+    return box.bottom >= 0 && box.top <= innerHeight && box.width > 0;
+  };
+  async function moveVideos(ms) {
+    const fixed = (video) => !video.seekable.length || video.seekable.end(video.seekable.length - 1) === 0;
+    await Promise.all(all('video').filter((video) => plays(video) && !copied.has(video) && onScreen(video) && fixed(video)).map(copyVideo));
     const jobs = [];
     for (const video of all('video')) {
-      if (video.paused || video.ended || !Number.isFinite(video.duration) || !video.duration) continue;
+      if (!plays(video)) continue;
       // A speed of zero stops the picture without a `pause` event, which players would react to.
       if (video.playbackRate !== 0) {
         speeds.set(video, video.playbackRate);
         video.playbackRate = 0;
       }
-      const box = video.getBoundingClientRect();
-      if (box.bottom < 0 || box.top > innerHeight || !box.width) continue;
+      if (!onScreen(video)) continue;
       const next = video.currentTime + (ms / 1000) * (speeds.get(video) ?? 1);
       jobs.push(
         new Promise((done) => {
@@ -240,7 +311,7 @@ export function installClock() {
         }),
       );
     }
-    return Promise.all(jobs);
+    await Promise.all(jobs);
   }
 
   /* ---- What the recorder calls ---- */
@@ -271,6 +342,7 @@ export function installClock() {
         if (!held) hold();
         if (inPage) {
           if (y !== undefined) this.scrollTo(y);
+          startAnimations();
           moveAnimations(ms);
           moveDrawings(ms);
           await moveVideos(ms);
@@ -284,6 +356,7 @@ export function installClock() {
           await runTimers(from + (ms * part) / parts);
           await runFrames();
         }
+        if (inPage) startAnimations();
       },
 
       /** Waits for pictures on screen. Nobody sees the wait, because time stands still. */
@@ -308,6 +381,8 @@ export function installClock() {
         ]);
       },
       paint: nextFrame,
+      /** How many videos could not be moved. */
+      stuckVideos: () => stuck,
       sleep: (ms) => new Promise((done) => realSetTimeout(done, ms)),
 
       /* The scroller is the page itself, or the large box that scrolls in its place. */

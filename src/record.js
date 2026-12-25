@@ -6,7 +6,7 @@ import sharp from 'sharp';
 import { CONSENT, hideBanners, styles } from './banners.js';
 import { launch, shut } from './browser.js';
 import { installClock } from './clock.js';
-import { checkMp4, writeAnimation, writeMp4 } from './encode.js';
+import { checkMp4, checkSize, writeAnimation, writeMp4 } from './encode.js';
 import { html, layout, mask, refresh } from './frame.js';
 import { SHORT, plan } from './motion.js';
 import { UserError, resolveOptions } from './options.js';
@@ -32,9 +32,12 @@ function watchNetwork(page) {
 }
 
 async function open(page, url, { strict }) {
+  // Kept separately, because a page that never finishes loading has still answered.
   let response;
+  const note = (item) => item.request().isNavigationRequest() && item.frame() === page.mainFrame() && (response = item);
+  page.on('response', note);
   try {
-    response = await page.goto(url, { waitUntil: 'load', timeout: 45_000 });
+    response = (await page.goto(url, { waitUntil: 'load', timeout: 45_000 })) ?? response;
   } catch (error) {
     const text = String(error.message);
     if (/ERR_NAME_NOT_RESOLVED|ERR_ADDRESS/.test(text)) throw new UserError(`There is no website at ${url}. Check the address`);
@@ -43,6 +46,10 @@ async function open(page, url, { strict }) {
     if (/ERR_FILE_NOT_FOUND/.test(text)) throw new UserError(`There is no file at ${url}`);
     // Some pages never finish loading. What is there by now can still be recorded.
     if (!/timeout/i.test(text)) throw new UserError(`${url} could not be opened: ${text}`);
+    // With --manual the browser may be asking the user for a password at this point.
+    if (strict && !response) throw new UserError(`${url} does not answer. Is the site running?`);
+  } finally {
+    page.off('response', note);
   }
   const status = response?.status() ?? 200;
   if (strict && status >= 400) {
@@ -56,12 +63,14 @@ async function open(page, url, { strict }) {
 /**
  * Runs in the page. Some sites send a "prove you are human" page and still report success.
  * Such pages are short, which tells them from an article that uses the same words.
+ * Phrases that ordinary pages and cookie banners use as well only count in the title.
  */
 function refused() {
   const text = `${document.title}\n${document.body?.innerText ?? ''}`;
   const words =
-    /prove your humanity|(verify|confirm)( that)? you('re| are) (a )?(real person|human|not a (ro)?bot)|are you a (human|robot)|blocked by network security|you have been blocked|just a moment\.\.\.|checking your browser|attention required|unusual traffic|security checkpoint|cookies to continue|pardon our interruption|press (&|and) hold|access denied/i;
-  return text.length < 1500 && words.test(text);
+    /prove your humanity|(verify|confirm)( that)? you('re| are) (a )?(real person|human|not a (ro)?bot)|are you a (human|robot)|blocked by network security|you have been blocked|checking your browser|detected unusual traffic|pardon our interruption/i;
+  const titles = /^\s*(just a moment\.\.\.|attention required|access denied|access to this page has been denied)|security checkpoint/i;
+  return text.length < 1500 && (words.test(text) || titles.test(document.title) || Boolean(document.querySelector('#px-captcha')));
 }
 
 const REFUSED = 'The site wants proof that a person is visiting, so there is nothing to record yet';
@@ -75,6 +84,16 @@ function dress(css) {
   for (const element of document.querySelectorAll('body *')) {
     if (getComputedStyle(element).contentVisibility === 'auto') element.style.contentVisibility = 'visible';
   }
+}
+
+/** Loads the pictures further down. Without a set size they have no height yet, and the page would seem shorter than it is. */
+async function wakePictures(ms) {
+  const lazy = [...document.querySelectorAll('img[loading="lazy" i]')];
+  for (const image of lazy) image.loading = 'eager';
+  const loaded = lazy
+    .filter((image) => !image.complete)
+    .map((image) => new Promise((done) => ['load', 'error'].forEach((event) => image.addEventListener(event, done, { once: true }))));
+  await Promise.race([Promise.all(loaded), globalThis.__websiteToVideo.sleep(ms)]);
 }
 
 /** Finds how far to scroll. */
@@ -113,6 +132,7 @@ function checkColour(background) {
 export async function record(url, given = {}) {
   const options = resolveOptions(url, given);
   if (options.background) checkColour(options.background);
+  checkSize(layout(options.frame, options.width, options.screen), options.formats);
   const log = given.onMessage ?? (() => {});
   const progress = given.onProgress ?? (() => {});
   const temp = await mkdtemp(join(tmpdir(), 'website-to-video-'));
@@ -191,13 +211,41 @@ async function run({ state, options, browser, temp, log, progress, waitForUser }
   const media = [{ name: 'prefers-reduced-motion', value: 'no-preference' }];
   if (options.theme) media.push({ name: 'prefers-color-scheme', value: options.theme });
   await page.emulateMediaFeatures(media);
-  page.on('dialog', (dialog) => dialog.dismiss().catch(() => {}));
+  if (screen.mobile) {
+    // Many sites choose their phone version by this line. Tablets leave out the word "Mobile".
+    const phone = options.device === 'phone';
+    const userAgent = (await browser.userAgent()).replace(/\([^)]*\)/, '(Linux; Android 10; K)').replace(/ Safari\//, phone ? ' Mobile Safari/' : ' Safari/');
+    await page.setUserAgent({ userAgent, userAgentMetadata: { platform: 'Android', platformVersion: '10.0.0', architecture: '', model: '', mobile: phone } });
+  }
+
+  // While the user prepares the page, its questions are theirs to answer.
+  let attended = options.manual;
+  let filming = false;
+  let asked;
+  const answer = (dialog) => {
+    // "Leave this page?" is a yes for our own reload. During the recording the page has to stay.
+    const leave = dialog.type() === 'beforeunload' && !filming;
+    return (leave ? dialog.accept() : dialog.dismiss()).catch(() => {});
+  };
+  page.on('dialog', (dialog) => (attended ? (asked = dialog) : answer(dialog)));
 
   const admitted = async () => {
     let blocked;
-    // Such pages like to reload themselves, and the question is lost then.
-    for (let attempt = 0; blocked === undefined && attempt < 6; attempt++) {
-      blocked = await page.evaluate(refused).catch(() => sleep(1000));
+    let timer;
+    const late = new Promise((_, fail) => {
+      timer = setTimeout(() => fail(new UserError(`${options.url} is too busy to answer, so it cannot be recorded. Check that it works in a normal browser`)), 20_000);
+    });
+    try {
+      // Such pages like to reload themselves, and the question is lost then.
+      for (let attempt = 0; blocked === undefined && attempt < 6; attempt++) {
+        const question = page.evaluate(refused).catch((error) => {
+          if (!/context|navigated|detached/i.test(error.message)) throw error;
+          return sleep(1000);
+        });
+        blocked = await Promise.race([question, late]);
+      }
+    } finally {
+      clearTimeout(timer);
     }
     if (blocked) {
       throw new UserError(`${REFUSED}. Add --manual: a window opens, you pass the check yourself and press Enter here`);
@@ -208,6 +256,9 @@ async function run({ state, options, browser, temp, log, progress, waitForUser }
   if (options.manual) {
     if (!waitForUser) throw new UserError('--manual needs a terminal to press Enter in');
     await waitForUser();
+    attended = false;
+    // A box that is still open would hold up everything below.
+    if (asked) await answer(asked);
     if (await page.evaluate(refused)) log(`${REFUSED}. The video may show only that notice`);
   } else {
     await network.quiet(5000);
@@ -241,8 +292,12 @@ async function run({ state, options, browser, temp, log, progress, waitForUser }
   await sleep(options.wait * 1000);
   if (!options.keepBanners) await within(5000, page.evaluate(hideBanners, CONSENT));
   if (options.manual) await page.evaluate(() => scrollTo(0, 0));
+  await page.evaluate(wakePictures, 10_000);
 
-  page.on('framenavigated', (frame) => frame === page.mainFrame() && (state.moved = true));
+  // Only new documents count. Many pages change their address while they scroll and stay where they are.
+  await client.send('Page.enable');
+  client.on('Page.frameNavigated', ({ frame }) => !frame.parentId && (state.moved = true));
+  filming = true;
   const site = tidySite(options.url, await page.evaluate(readSite));
   let distance = await page.evaluate(measure, options.stop);
   if (typeof distance === 'string') throw new UserError(`--to: ${distance}`);
@@ -355,6 +410,7 @@ async function run({ state, options, browser, temp, log, progress, waitForUser }
       progress('record', (index + 1) / count);
     }
     await Promise.all(busy);
+    if (await page.evaluate(() => globalThis.__websiteToVideo.stuckVideos())) log('A video on this page stands still, because its server does not let the recorder move it. Try --live');
     return saved;
   }
 
