@@ -1,0 +1,61 @@
+{
+  "name": "website-to-video",
+  "version": "1.0.0",
+  "description": "Record any website as a smooth scrolling video, GIF, MP4 or animated WebP. Made for README demos, portfolios and social media.",
+  "keywords": [
+    "website-to-video",
+    "website-to-gif",
+    "record-website",
+    "url-to-video",
+    "url-to-gif",
+    "webpage-to-video",
+    "website-recorder",
+    "screen-recorder",
+    "readme-gif",
+    "readme",
+    "demo",
+    "gif",
+    "webp",
+    "mp4",
+    "website-screenshot",
+    "puppeteer",
+    "headless-chrome",
+    "portfolio",
+    "cli"
+  ],
+  "homepage": "https://github.com/rever273/website-to-video#readme",
+  "bugs": "https://github.com/rever273/website-to-video/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rever273/website-to-video.git"
+  },
+  "license": "MIT",
+  "author": "rever273 (https://github.com/rever273)",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    }
+  },
+  "types": "./src/index.d.ts",
+  "bin": {
+    "website-to-video": "bin/website-to-video.js"
+  },
+  "files": [
+    "bin",
+    "src"
+  ],
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=2"
+  },
+  "dependencies": {
+    "@puppeteer/browsers": "3.3.3",
+    "mediabunny": "1.66.8",
+    "puppeteer-core": "26.3.0",
+    "sharp": "0.35.6"
+  }
+}

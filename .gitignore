@@ -1,0 +1,5 @@
+node_modules/
+website-to-video/
+*.log
+.DS_Store
+Thumbs.db
